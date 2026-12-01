@@ -719,6 +719,116 @@ __device__ __forceinline__ typename RadixTopKTraits<DType>::OrderedType RadixSel
 }
 
 /*!
+ * \brief Find the k-th largest element by streaming from global memory (single-CTA, fixed SMEM).
+ *
+ * Used when a row does not fit in a single CTA's shared memory and the GPU cannot safely
+ * co-reside a multi-CTA software-barrier group (e.g. low-SM GPUs). Performs the same MSB-first
+ * radix-256 selection as RadixSelectFromSharedMemory while using only fixed_smem_aligned bytes
+ * of shared memory.
+ */
+template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE, typename DType>
+__device__ __forceinline__ typename RadixTopKTraits<DType>::OrderedType RadixSelectStreaming(
+    const DType* input, uint32_t vocab_size, uint32_t k, uint32_t* local_histogram,
+    uint32_t* suffix_sum, uint32_t* shared_scalars, uint32_t tx) {
+  using Traits = RadixTopKTraits<DType>;
+  using OrderedType = typename Traits::OrderedType;
+
+  constexpr uint32_t RADIX = 256;
+  constexpr uint32_t RADIX_BITS = 8;
+  constexpr uint32_t ORDERED_BITS = sizeof(OrderedType) * 8;
+  constexpr uint32_t NUM_ROUNDS = ORDERED_BITS / RADIX_BITS;
+
+#define prefix_cache (shared_scalars[0])
+#define remaining_k_cache (shared_scalars[1])
+#define found_bucket (shared_scalars[2])
+#define found_remaining_k (shared_scalars[3])
+
+  if (tx == 0) {
+    prefix_cache = 0;
+    remaining_k_cache = k;
+  }
+  __syncthreads();
+
+  const uint32_t aligned_size = (vocab_size / VEC_SIZE) * VEC_SIZE;
+  vec_t<DType, VEC_SIZE> input_vec;
+
+  for (uint32_t round = 0; round < NUM_ROUNDS; round++) {
+    const uint32_t shift = ORDERED_BITS - (round + 1) * RADIX_BITS;
+    const uint32_t prefix = prefix_cache;
+    const uint32_t remaining_k = remaining_k_cache;
+    const OrderedType mask =
+        (round == 0)
+            ? OrderedType(0)
+            : static_cast<OrderedType>(~uint32_t(0) << (ORDERED_BITS - round * RADIX_BITS));
+    const OrderedType prefix_ordered = static_cast<OrderedType>(prefix);
+
+    for (uint32_t i = tx; i < RADIX; i += BLOCK_THREADS) {
+      local_histogram[i] = 0;
+    }
+    __syncthreads();
+
+#pragma unroll 2
+    for (uint32_t i = tx * VEC_SIZE; i < aligned_size; i += BLOCK_THREADS * VEC_SIZE) {
+      input_vec.cast_load(input + i);
+#pragma unroll
+      for (uint32_t j = 0; j < VEC_SIZE; ++j) {
+        OrderedType ordered = Traits::ToOrdered(input_vec[j]);
+        if ((ordered & mask) == prefix_ordered) {
+          uint32_t bucket = (ordered >> shift) & 0xFF;
+          atomicAdd(&local_histogram[bucket], 1);
+        }
+      }
+    }
+    for (uint32_t i = aligned_size + tx; i < vocab_size; i += BLOCK_THREADS) {
+      OrderedType ordered = Traits::ToOrdered(input[i]);
+      if ((ordered & mask) == prefix_ordered) {
+        uint32_t bucket = (ordered >> shift) & 0xFF;
+        atomicAdd(&local_histogram[bucket], 1);
+      }
+    }
+    __syncthreads();
+
+    for (uint32_t i = tx; i < RADIX; i += BLOCK_THREADS) {
+      suffix_sum[i] = local_histogram[i];
+    }
+    __syncthreads();
+
+    RadixSuffixSum<BLOCK_THREADS>(suffix_sum, tx);
+
+    if (tx == 0) {
+      found_bucket = 0;
+      found_remaining_k = remaining_k;
+    }
+    __syncthreads();
+
+    if (tx < RADIX) {
+      uint32_t count_ge = suffix_sum[tx];
+      uint32_t count_gt = (tx + 1 < RADIX) ? suffix_sum[tx + 1] : 0;
+      if (count_ge >= remaining_k && count_gt < remaining_k) {
+        found_bucket = tx;
+        found_remaining_k = remaining_k - count_gt;
+      }
+    }
+    __syncthreads();
+
+    if (tx == 0) {
+      prefix_cache = prefix | (found_bucket << shift);
+      remaining_k_cache = found_remaining_k;
+    }
+    __syncthreads();
+  }
+
+  OrderedType ordered_pivot = static_cast<OrderedType>(prefix_cache);
+
+#undef prefix_cache
+#undef remaining_k_cache
+#undef found_bucket
+#undef found_remaining_k
+
+  return ordered_pivot;
+}
+
+/*!
  * \brief Collect top-k indices based on pivot value with custom output transform (Single Pass).
  *
  * This optimized version uses a single pass to write all elements:
@@ -1393,7 +1503,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKKernel_Unified(
 }
 
 template <uint32_t BLOCK_THREADS, uint32_t VEC_SIZE, bool SINGLE_CTA, typename DType,
-          typename IdType>
+          typename IdType, bool STREAMING = false>
 __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_MultiCTA(
     DType* logits,         // [batch, vocab_size]
     DType* masked_logits,  // [batch, vocab_size]
@@ -1403,6 +1513,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_Multi
     uint32_t chunk_size,        // elements per CTA
     uint32_t ctas_per_group)    // CTAs per row (1 if SINGLE_CTA)
 {
+  static_assert(!STREAMING || SINGLE_CTA, "STREAMING mode requires SINGLE_CTA");
   // Type traits for FP16/BF16/FP32 support
   using Traits = RadixTopKTraits<DType>;
   using OrderedType = typename Traits::OrderedType;
@@ -1414,11 +1525,11 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_Multi
   const uint32_t cta_in_group = global_cta_id % ctas_per_group;
   const uint32_t tx = threadIdx.x;
 
-  // Shared memory layout: [fixed storage] [ordered values cache]
+  // Shared memory layout: [fixed storage] [ordered values cache (unused when STREAMING)]
   extern __shared__ uint8_t smem[];
 
   // Fixed shared memory (at the beginning)
-  // histogram[256] + suffix[256] + 5 scalars (for RadixSelectFromSharedMemory)
+  // histogram[256] + suffix[256] + 5 scalars (for RadixSelectFromSharedMemory / RadixSelectStreaming)
   constexpr size_t fixed_smem_size = sizeof(uint32_t) * (RADIX + RADIX + 5);
   uint32_t* local_histogram = reinterpret_cast<uint32_t*>(smem);
   uint32_t* suffix_sum = local_histogram + RADIX;
@@ -1446,6 +1557,7 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_Multi
 
     if (row_idx >= batch_size) break;
 
+    const size_t row_offset = static_cast<size_t>(row_idx) * vocab_size;
     const uint32_t chunk_start = cta_in_group * chunk_size;
     const uint32_t chunk_end = min(chunk_start + chunk_size, vocab_size);
     const uint32_t actual_chunk_size = chunk_end - chunk_start;
@@ -1455,18 +1567,19 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_Multi
     DType pivot = Traits::NegInf();
 
     if (k >= vocab_size) {
-      // k >= vocab_size: no masking needed, just copy
-      vec_t<DType, VEC_SIZE> logits_vec_copy;
-      const uint32_t aligned_size = (actual_chunk_size / VEC_SIZE) * VEC_SIZE;
+      // k >= vocab_size: no masking needed, just copy when out-of-place
+      if (logits != masked_logits) {
+        vec_t<DType, VEC_SIZE> logits_vec_copy;
+        const uint32_t aligned_size = (actual_chunk_size / VEC_SIZE) * VEC_SIZE;
 #pragma unroll 2
-      for (uint32_t i = tx * VEC_SIZE; i < aligned_size; i += BLOCK_THREADS * VEC_SIZE) {
-        logits_vec_copy.cast_load(logits + row_idx * vocab_size + chunk_start + i);
-        logits_vec_copy.store(masked_logits + row_idx * vocab_size + chunk_start + i);
-      }
-      // Handle tail
-      for (uint32_t i = aligned_size + tx; i < actual_chunk_size; i += BLOCK_THREADS) {
-        masked_logits[row_idx * vocab_size + chunk_start + i] =
-            logits[row_idx * vocab_size + chunk_start + i];
+        for (uint32_t i = tx * VEC_SIZE; i < aligned_size; i += BLOCK_THREADS * VEC_SIZE) {
+          logits_vec_copy.cast_load(logits + row_offset + chunk_start + i);
+          logits_vec_copy.store(masked_logits + row_offset + chunk_start + i);
+        }
+        // Handle tail
+        for (uint32_t i = aligned_size + tx; i < actual_chunk_size; i += BLOCK_THREADS) {
+          masked_logits[row_offset + chunk_start + i] = logits[row_offset + chunk_start + i];
+        }
       }
 
       // Clear histogram for next iteration (in case it's k < vocab_size)
@@ -1488,14 +1601,19 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_Multi
       continue;
     }
 
-    // Stage 1: Load the chunk into shared memory, then radix-select the pivot.
-    uint32_t local_gt_count = 0;  // Not used in this kernel
-    uint32_t local_eq_count = 0;  // Not used in this kernel
-    OrderedType ordered_pivot =
-        RadixSelectFindPivot<BLOCK_THREADS, VEC_SIZE, SINGLE_CTA, false, DType>(
-            logits + row_idx * vocab_size, shared_ordered, local_histogram, suffix_sum,
-            shared_scalars, state, chunk_start, actual_chunk_size, k, barrier_phase, ctas_per_group,
-            cta_in_group, tx, iter, local_gt_count, local_eq_count);
+    // Stage 1: Radix-select the pivot (streaming from global/L2 or cached in shared memory).
+    OrderedType ordered_pivot;
+    if constexpr (STREAMING) {
+      ordered_pivot = RadixSelectStreaming<BLOCK_THREADS, VEC_SIZE, DType>(
+          logits + row_offset, vocab_size, k, local_histogram, suffix_sum, shared_scalars, tx);
+    } else {
+      uint32_t local_gt_count = 0;  // Not used in this kernel
+      uint32_t local_eq_count = 0;  // Not used in this kernel
+      ordered_pivot = RadixSelectFindPivot<BLOCK_THREADS, VEC_SIZE, SINGLE_CTA, false, DType>(
+          logits + row_offset, shared_ordered, local_histogram, suffix_sum, shared_scalars, state,
+          chunk_start, actual_chunk_size, k, barrier_phase, ctas_per_group, cta_in_group, tx, iter,
+          local_gt_count, local_eq_count);
+    }
 
     pivot = Traits::FromOrdered(ordered_pivot);
 
@@ -1506,18 +1624,18 @@ __global__ void __launch_bounds__(BLOCK_THREADS) RadixTopKMaskLogitsKernel_Multi
 
 #pragma unroll 2
     for (uint32_t i = tx * VEC_SIZE; i < aligned_size; i += BLOCK_THREADS * VEC_SIZE) {
-      logits_vec.cast_load(logits + row_idx * vocab_size + chunk_start + i);
+      logits_vec.cast_load(logits + row_offset + chunk_start + i);
 #pragma unroll
       for (uint32_t j = 0; j < VEC_SIZE; ++j) {
         logits_vec[j] = (logits_vec[j] >= pivot) ? logits_vec[j] : neg_inf;
       }
-      logits_vec.store(masked_logits + row_idx * vocab_size + chunk_start + i);
+      logits_vec.store(masked_logits + row_offset + chunk_start + i);
     }
 
     // Handle tail
     for (uint32_t i = aligned_size + tx; i < actual_chunk_size; i += BLOCK_THREADS) {
-      DType val = logits[row_idx * vocab_size + chunk_start + i];
-      masked_logits[row_idx * vocab_size + chunk_start + i] = (val >= pivot) ? val : neg_inf;
+      DType val = logits[row_offset + chunk_start + i];
+      masked_logits[row_offset + chunk_start + i] = (val >= pivot) ? val : neg_inf;
     }
   }
 
@@ -1572,11 +1690,26 @@ cudaError_t RadixTopKMaskLogitsMultiCTA(DType* logits, DType* masked_logits, IdT
   const bool single_cta = (ctas_per_group == 1);
 
   // The multi-CTA path uses a software barrier whose participants must all be
-  // resident concurrently.  Low-SM GPUs cannot provide that guarantee once a
-  // row spans multiple CTAs, so fail before launching instead of risking a
-  // permanent stream hang.  The barrier-free single-CTA path remains enabled.
-  if (!single_cta && num_sms <= 16) {
-    return cudaErrorNotSupported;
+  // resident concurrently. When the GPU cannot safely co-reside a multi-CTA
+  // group (e.g. low-SM GPUs with <= 16 SMs or ctas_per_group exceeding active
+  // CTA capacity), fall back to a barrier-free single-CTA streaming kernel that
+  // reads logits from global memory / L2 each radix round using fixed SMEM.
+  if (!single_cta) {
+    FLASHINFER_CUDA_CALL(
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+    int max_blocks_per_sm = 0;
+    FLASHINFER_CUDA_CALL(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &max_blocks_per_sm, kernel, BLOCK_THREADS, smem_size));
+    if (num_sms <= 16 || max_blocks_per_sm <= 0 ||
+        ctas_per_group > static_cast<uint32_t>(num_sms * max_blocks_per_sm)) {
+      DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
+        kernel = (const void*)RadixTopKMaskLogitsKernel_MultiCTA<BLOCK_THREADS, VEC_SIZE, true,
+                                                                 DType, IdType, true>;
+      });
+      ctas_per_group = 1;
+      chunk_size = vocab_size;
+      smem_size = static_cast<uint32_t>(fixed_smem_aligned);
+    }
   }
 
   // Calculate number of groups (how many rows to process concurrently)

@@ -4138,6 +4138,57 @@ def test_top_k_mask_logits_mixed_k_persistent_loop(dtype):
             )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("vocab_size", [262144, 262143])
+@pytest.mark.parametrize("in_place", [False, True])
+def test_top_k_mask_logits_large_vocab_and_inplace(dtype, vocab_size, in_place):
+    """Test top_k_mask_logits on large vocabularies (including low-SM streaming fallback),
+    covering unaligned tail, ties, -inf inputs, mixed/disabled k, in-place mutation,
+    and CUDA graph replay."""
+    device = torch.device("cuda:0")
+    generator = torch.Generator(device=device).manual_seed(123)
+    k_list = [1, 64, vocab_size, -1, 5, 17, 1, 64, 3, 256, vocab_size, 12]
+    batch_size = len(k_list)
+    logits = torch.randn((batch_size, vocab_size), device=device, generator=generator)
+    # Inject explicit ties and -inf values on row 4 (k=5) and row 5 (k=17).
+    logits[4, :8] = 10.0
+    logits[5, :100] = float("-inf")
+    logits = logits.to(dtype)
+    k_values = torch.tensor(k_list, device=device, dtype=torch.int32)
+
+    expected = torch.empty_like(logits)
+    for i, k in enumerate(k_list):
+        row = logits[i]
+        if k < 0 or k >= vocab_size:
+            expected[i] = row
+        else:
+            pivot = torch.topk(row.float(), k, sorted=True).values[-1].to(dtype)
+            expected[i] = torch.where(row >= pivot, row, torch.tensor(float("-inf"), dtype=dtype, device=device))
+
+    if in_place:
+        flashinfer.sampling.get_sampling_module()
+        row_states = torch.zeros(1024 * 1024, dtype=torch.uint8, device=device)
+        buf = logits.clone()
+        torch.ops.flashinfer.top_k_mask_logits_out(buf, buf, k_values, 0, row_states)
+        torch.testing.assert_close(buf, expected, rtol=0, atol=0)
+
+        # Verify CUDA graph capture and replay for in-place execution.
+        graph_buf = logits.clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            torch.ops.flashinfer.top_k_mask_logits_out(
+                graph_buf, graph_buf, k_values, 0, row_states
+            )
+        for _ in range(2):
+            graph_buf.copy_(logits)
+            graph.replay()
+            torch.cuda.synchronize(device)
+            torch.testing.assert_close(graph_buf, expected, rtol=0, atol=0)
+    else:
+        actual = flashinfer.sampling.top_k_mask_logits(logits, k_values)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("initial_offset", [0, 12])
 def test_get_seed_and_offset_reserves_current_range(initial_offset):
     seed = 12345
